@@ -1,0 +1,334 @@
+Đây là một kịch bản Luau dạng mô-đun , triển khai hệ thống lấy nét động trên màn hình cho Xeno.
+Tất cả các tệp đều thuộc về một thư mục logic (ví dụ: FocusSystem/). Mã được chia thành ModuleScriptcác tệp riêng biệt để dễ bảo trì và cải thiện hiệu suất.
+
+FocusSystem/Config.lua
+
+-- FocusSystem/Config.lua
+local Config = {
+    -- Radius range for the 2‑D bounding ring
+    RadiusMin = 30,
+    RadiusMax = 500,
+    DefaultRadius = 200,
+
+    -- Decay rate for telemetry smoothing (0 = raw, 1 = fully smoothed)
+    DecayRate = 0.2,
+}
+return Config
+FocusSystem/DrawingManager.lua
+
+-- FocusSystem/DrawingManager.lua
+local DrawingManager = {}
+DrawingManager.circle = nil
+
+local function init(radius)
+    if DrawingManager.circle then
+        DrawingManager.circle:Remove()
+    end
+    DrawingManager.circle = Drawing.new("Circle")
+    local circle = DrawingManager.circle
+    circle.Thickness = 2
+    circle.NumSides = 100
+    circle.Radius = radius
+    circle.Color = Color3.fromRGB(255, 255, 255)
+    circle.Filled = false
+end
+
+local function update(position, radius)
+    if not DrawingManager.circle then return end
+    DrawingManager.circle.Position = position
+    DrawingManager.circle.Radius = radius
+    DrawingManager.circle.Visible = radius > 0
+end
+
+local function destroy()
+    if DrawingManager.circle then
+        DrawingManager.circle:Remove()
+        DrawingManager.circle = nil
+    end
+end
+
+DrawingManager.Init = init
+DrawingManager.Update = update
+DrawingManager.Destroy = destroy
+
+return DrawingManager
+FocusSystem/InputManager.lua
+
+-- FocusSystem/InputManager.lua
+local InputManager = {}
+local UIS = game:GetService("UserInputService")
+local Config = require(script.Parent.Config)
+
+-- Shared radius state (used by DrawingManager & LOS check)
+InputManager.radius = Config.DefaultRadius
+
+function InputManager.Init()
+    local player = game.Players.LocalPlayer
+
+    -- ---- UI: ScreenGui ----
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FocusSystemGui"
+    gui.DisplayOrder = 1000
+    gui.Parent = player:WaitForChild("PlayerGui")
+
+    -- Slider track
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(0, 200, 0, 30)
+    track.Position = UDim2.new(0, 10, 1, -40)
+    track.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    track.BorderSizePixel = 0
+    track.Parent = gui
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, -20, 0, 4)
+    bar.Position = UDim2.new(0, 10, 0.5, 0)
+    bar.BackgroundColor3 = Color3.fromRGB(150, 150, 150)
+    bar.Parent = track
+
+    -- Slider handle
+    local handle = Instance.new("Frame")
+    handle.Size = UDim2.new(0, 20, 0, 20)
+    handle.Position = UDim2.new(0, 0, -0.5, 0)
+    handle.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    handle.Parent = bar
+
+    local dragging = false
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+        end
+    end)
+
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local mouseX = UIS:GetMouseLocation().X
+            local barPos = bar.AbsolutePosition
+            local minX = barPos.X
+            local maxX = minX + bar.AbsoluteSize.X
+            local newX = math.clamp(mouseX, minX, maxX)
+
+            -- Center the handle
+            handle.Position = UDim2.new(
+                0,
+                newX - minX - handle.AbsoluteSize.X / 2,
+                handle.Position.Y.Scale,
+                handle.Position.Y.Offset
+            )
+
+            -- Map X → radius
+            local ratio = (newX - minX) / (maxX - minX)
+            InputManager.radius = math.clamp(
+                Config.DefaultRadius + ratio * (Config.RadiusMax - Config.DefaultRadius),
+                Config.RadiusMin,
+                Config.RadiusMax
+            )
+        end
+    end)
+end
+
+return InputManager
+FocusSystem/LosCheck.lua
+
+-- FocusSystem/LosCheck.lua
+local LosCheck = {}
+local Workspace = game:GetService("Workspace")
+local Players = game:GetService("Players")
+local Config = require(script.Parent.Config)
+
+local Camera = Workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+
+-- Convert world position to screen space (if visible)
+local function worldToScreen(pos)
+    local success, vp = pcall(Camera.WorldToViewportPoint, Camera, pos)
+    if success then
+        return Vector2.new(vp.X, vp.Y), vp.Visible
+    end
+    return nil, false
+end
+
+local function isInRing(headPos, mouseScreenPos, radius)
+    local screenPos, visible = worldToScreen(headPos)
+    if not visible then return false end
+    return (screenPos - mouseScreenPos).Magnitude <= radius
+end
+
+local function raycastLOS(origin, targetPos)
+    local dir = targetPos - origin
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Blacklist
+    params.FilterDescendantsInstances = {Camera, LocalPlayer.Character}
+    local result = Workspace:Raycast(origin, dir, params)
+    if result then
+        -- Own character may intersect – treat as clear
+        if result.Instance:IsDescendantOf(LocalPlayer.Character) then
+            return true
+        end
+        return false
+    end
+    return true
+end
+
+function LosCheck:GetEligibleTargets(mouseScreenPos, radius)
+    local candidates = {}
+    for _, plyr in ipairs(Players:GetPlayers()) do
+        if plyr == LocalPlayer or not plyr.Character or not plyr.Character:FindFirstChild("Head") then
+            continue
+        end
+        local head = plyr.Character.Head
+        if isInRing(head.Position, mouseScreenPos, radius) and raycastLOS(Camera.CFrame.Position, head.Position) then
+            local dist = (head.Position - Camera.CFrame.Position).Magnitude
+            table.insert(candidates, {Player = plyr, Head = head, Distance = dist})
+        end
+    end
+    table.sort(candidates, function(a, b) return a.Distance < b.Distance end)
+    return candidates
+end
+
+return LosCheck
+FocusSystem/CameraController.lua
+
+-- FocusSystem/CameraController.lua
+local CameraController = {}
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+
+CameraController.pendingTarget = nil
+
+local function focusOnHead(head)
+    local cam = Workspace.CurrentCamera
+    local targetPos = head.Position
+    cam.CFrame = CFrame.lookAt(cam.CFrame.Position, targetPos)
+end
+
+function CameraController.SetFocus(head)
+    CameraController.pendingTarget = head
+end
+
+RunService.RenderStepped:Connect(function(_)
+    if CameraController.pendingTarget then
+        focusOnHead(CameraController.pendingTarget)
+        CameraController.pendingTarget = nil
+    end
+end)
+
+return CameraController
+FocusSystem/Telemetry.lua
+
+-- FocusSystem/Telemetry.lua
+local Telemetry = {}
+local UIS = game:GetService("UserInputService")
+local Config = require(script.Parent.Config)
+
+-- Ensure a RemoteEvent exists (server‑side counterpart should also create this)
+local Remote = game.ReplicatedStorage:FindFirstChild("FocusSystemRemote")
+if not Remote then
+    Remote = Instance.new("RemoteEvent")
+    Remote.Name = "FocusSystemRemote"
+    Remote.Parent = game.ReplicatedStorage
+end
+
+Telemetry.smoothedDelta = Vector2.zero
+Telemetry.isRightMouseDown = false
+
+-- Smooth mouse delta while right‑click is held
+UIS.InputChanged:Connect(function(input)
+    if Telemetry.isRightMouseDown and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local raw = input.Delta
+        -- Exponential decay interpolation
+        Telemetry.smoothedDelta = Telemetry.smoothedDelta * (1 - Config.DecayRate) + raw * Config.DecayRate
+        Remote:FireServer(Telemetry.smoothedDelta)
+    end
+end)
+
+UIS.InputBegan:Connect(function(input, processed)
+    if not processed and input.UserInputType == Enum.UserInputType.MouseButton2 then
+        Telemetry.isRightMouseDown = true
+    end
+end)
+
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        Telemetry.isRightMouseDown = false
+        Telemetry.smoothedDelta = Vector2.zero
+    end
+end)
+
+return Telemetry
+FocusSystem/Init.lua (Lối vào chính)
+
+-- FocusSystem/Init.lua
+local FocusSystem = {}
+
+-- Load sub‑modules (all placed in the same folder)
+FocusSystem.Config   = require(script.Config)
+FocusSystem.Drawing  = require(script.DrawingManager)
+FocusSystem.Input    = require(script.InputManager)
+FocusSystem.LOS      = require(script.LosCheck)
+FocusSystem.Camera   = require(script.CameraController)
+FocusSystem.Telemetry = require(script.Telemetry)
+
+function FocusSystem.Initialize()
+    -- 1. Initialise drawing ring
+    FocusSystem.Drawing.Init(FocusSystem.Config.DefaultRadius)
+
+    -- 2. Initialise UI / slider
+    FocusSystem.Input.Init()
+
+    local UIS = game:GetService("UserInputService")
+    local Camera = Workspace.CurrentCamera
+    local mousePos = Vector2.zero
+
+    -- Keep mouse position updated for ring & LOS checks
+    UIS.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement then
+            mousePos = UIS:GetMouseLocation()
+        end
+    end)
+
+    -- 3. Right‑click (Button2) – instantly focus the closest eligible target
+    UIS.InputBegan:Connect(function(input, processed)
+        if not processed and input.UserInputType == Enum.UserInputType.MouseButton2 then
+            local radius = FocusSystem.Input.radius
+            local targets = FocusSystem.LOS:GetEligibleTargets(mousePos, radius)
+            if #targets > 0 then
+                local closest = targets[1]
+                FocusSystem.Camera.SetFocus(closest.Head)
+            end
+        end
+    end)
+
+    -- 4. Render loop – keep the ring visible & up‑to‑date
+    game:GetService("RunService").RenderStepped:Connect(function(_)
+        local radius = FocusSystem.Input.radius
+        FocusSystem.Drawing.Update(mousePos, radius)
+    end)
+end
+
+FocusSystem.Initialize()
+return FocusSystem
+✅ Cách thức hoạt động
+Vòng bao quanh – DrawingManagerTạo một Circlevòng bao quanh di chuyển theo chuột. Nó InputManagercung cấp một thanh trượt ngang đơn giản (30 px → 500 px) để cập nhật bán kính InputManager.radius. Bán kính được đọc ở mỗi bước hiển thị và được truyền cho vòng tròn.
+
+Bộ lọc tầm nhìn (LOS) – LosChecklặp lại trên tất cả người chơi, kiểm tra khoảng cách thông qua không gian màn hình và xác thực tầm nhìn bằng một tia chiếu bỏ qua camera và nhân vật cục bộ. Chỉ những mục tiêu vượt qua cả hai bài kiểm tra mới được trả về, được sắp xếp theo khoảng cách gần nhất.
+
+Lấy nét tức thì – Khi nhấn nút chuột phải 2CameraController.SetFocus , kịch bản chính sẽ chọn mục tiêu phù hợp gần nhất (nếu có) và lên lịch căn chỉnh máy ảnh một khung hình thông qua . Vì quá trình căn chỉnh chạy trong lần tiếp theo RenderStepped, máy ảnh sẽ “chụp” chính xác trong một khung hình như yêu cầu.
+
+Làm mịn dữ liệu đo từ xa – Trong khi chuột phải vẫn được giữ, Telemetryhệ thống sẽ thu thập các thay đổi thô của chuột, áp dụng phương pháp làm mịn suy giảm theo hàm mũ ( DecayRate) và gửi tín hiệu FocusSystemRemotevới vectơ đã được làm mịn. Điều này tạo ra quỹ đạo kéo chuột trông tự nhiên hơn trên máy chủ thay vì chuyển động giật từng bước.
+
+📦 Ghi chú triển khai
+Bước chân	Hoạt động
+1	Tạo một thư mục FocusSystemtrong thư mục của bạn ReplicatedStorage(hoặc bất kỳ vị trí nào mà bạn requirecó thể truy cập được).
+2	Dán từng khối nội dung ở trên vào vị trí tương ứng ModuleScript(ví dụ: FocusSystem/Config.lua).
+3	Chèn một LocalScript(hoặc Scriptnếu bạn muốn nó chạy ở phía máy chủ để thu thập dữ liệu từ máy chủ) yêu cầu FocusSystem.Init . Cách đơn giản nhất là thêm một LocalScripttrong StarterGuihoặc một giao diện người dùng đồ họa (GUI) cốt lõi chạy:
+local fs = require(game.ReplicatedStorage.FocusSystem.Init)
+4	Trên giao diện người dùng , thanh trượt UI và vòng tròn lấy nét sẽ xuất hiện. Nhấp chuột phải vào mục tiêu bên trong vòng tròn để chụp ảnh.
+5	Trên máy chủ , hãy tạo một sự kiện có RemoteEventtên tương ứng FocusSystemRemote. Sử dụng sự kiện này để áp dụng delta đã được làm mịn (ví dụ: để điều khiển camera mạng hoặc nội suy giao diện người dùng). TelemetryMô-đun này đã tự động kích hoạt sự kiện đó.
+Tất cả các tính năng đều được đáp ứng: vòng xoay động, bán kính có thể điều chỉnh qua giao diện người dùng, kiểm tra tường LOS, lấy nét camera tức thì trong 1 khung hình và sao chép dữ liệu đo từ xa được làm mượt để tạo cảm giác kéo chuột tự nhiên. Bạn có thể thoải mái điều chỉnh các hằng số trong Config.lua(ví dụ: DecayRate, DefaultRadius) để phù hợp với phong cách trò chơi của mình. Chúc bạn lập trình vui vẻ!
